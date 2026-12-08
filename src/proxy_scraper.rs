@@ -1,17 +1,23 @@
-import os
-import sys
-import urllib.request
-import tempfile
-import shutil
-from datetime import datetime
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-from modules.colors import (
-    RESET, BOLD, DIM, lerp, rgb,
-    PURPLE, DEEP_PURPLE, CHARCOAL, DARK_CHARCOAL, TEAL, DARK_TEAL,
-    WHITE, GRAY, MUTED, AMBER, GREEN, RED, BORDER_P,
-)
+use chrono::Local;
+use crossterm::cursor::{Hide, MoveUp};
+use crossterm::queue;
+use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
+use crossterm::terminal::{Clear, ClearType};
+use futures::stream::{self, StreamExt};
 
-SOURCES = [
+use crate::colors::{
+    build_progress_bar, format_commas, pad_box_line, truncate_ellipsis, CursorShowGuard, ASH,
+    BOLD, BORDER_P, COLOR_ASH, GREEN, GREY_HOT, GREY_MID, MUTED, NEON_GREEN, PANEL_INNER, RED,
+    RESET, SPINNER, WHITE,
+};
+
+pub const SOURCES: &[&str] = &[
     "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=10000&country=all",
     "https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks4&timeout=10000&country=all",
     "https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5&timeout=10000&country=all",
@@ -22,7 +28,6 @@ SOURCES = [
     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks4&proxy_format=ipport&format=text",
     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=ipport&format=text",
     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=all&proxy_format=ipport&format=text",
-
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt",
     "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
@@ -55,7 +60,6 @@ SOURCES = [
     "https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/master/proxy_files/http_proxies.txt",
     "https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/master/proxy_files/socks4_proxies.txt",
     "https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/master/proxy_files/socks5_proxies.txt",
-
     "https://raw.githubusercontent.com/r00tee/Proxy-List/main/Https.txt",
     "https://raw.githubusercontent.com/r00tee/Proxy-List/main/Socks4.txt",
     "https://raw.githubusercontent.com/r00tee/Proxy-List/main/Socks5.txt",
@@ -118,12 +122,10 @@ SOURCES = [
     "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
     "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks4/data.txt",
     "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt",
-
     "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/http.txt",
     "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/https.txt",
     "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/socks4.txt",
     "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/socks5.txt",
-
     "https://raw.githubusercontent.com/Skillter/ProxyGather/master/proxies/working-proxies-http.txt",
     "https://raw.githubusercontent.com/Skillter/ProxyGather/master/proxies/working-proxies-socks4.txt",
     "https://raw.githubusercontent.com/Skillter/ProxyGather/master/proxies/working-proxies-socks5.txt",
@@ -188,7 +190,6 @@ SOURCES = [
     "https://raw.githubusercontent.com/AlphaBei254/free-proxies/master/files/http.json",
     "https://raw.githubusercontent.com/AlphaBei254/free-proxies/master/files/socks4.json",
     "https://raw.githubusercontent.com/AlphaBei254/free-proxies/master/files/socks5.json",
-
     "https://raw.githubusercontent.com/proxy4parsing/proxy-list/main/http.txt",
     "https://raw.githubusercontent.com/proxy4parsing/proxy-list/main/socks4.txt",
     "https://raw.githubusercontent.com/proxy4parsing/proxy-list/main/socks5.txt",
@@ -266,87 +267,437 @@ SOURCES = [
     "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/socks5.txt",
     "https://raw.githubusercontent.com/saisuiu/Lionkings-Http-Proxys-Proxies/main/free.txt",
     "https://raw.githubusercontent.com/saisuiu/Lionkings-Http-Proxys-Proxies/main/cnfree.txt",
-]
+];
 
+async fn fetch_source(client: reqwest::Client, url: &'static str) -> Result<Vec<String>, String> {
+    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    let proxies = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.contains(':') && !l.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect();
+    Ok(proxies)
+}
 
-def run_proxy_scraper():
-    all_proxies = set()
-    sys.stdout.write(f"\n  {BORDER_P}┌───[ {WHITE}{BOLD}PROXY SCRAPER ENGINE{RESET}{BORDER_P} ]{'─'*50}┐{RESET}\n")
-    sys.stdout.write(f"  {BORDER_P}│{RESET}  {TEAL}Fetching proxies from {len(SOURCES)} public sources...{RESET}\n")
-    sys.stdout.write(f"  {BORDER_P}├{'─'*71}┤{RESET}\n")
+const FEED_ROWS: usize = 5;
+const LIVE_BLOCK_ROWS: u16 = 9;
 
-    for i, url in enumerate(SOURCES, 1):
-        domain_src = url.split("/")[2][:35]
-        t = (i - 1) / max(1, len(SOURCES) - 1)
-        r, g, b = lerp([168, 85, 247], [45, 212, 191], t)
-        c_src = rgb(r, g, b)
-        sys.stdout.write(
-            f"  {BORDER_P}│{RESET}  {MUTED}[{i:>3}/{len(SOURCES)}]{RESET} "
-            f"{c_src}{domain_src:<36}{RESET} ... "
-        )
-        sys.stdout.flush()
+#[derive(Clone)]
+struct FeedEntry {
+    ok: bool,
+    source: String,
+    detail: String,
+}
 
-        try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-            )
-            with urllib.request.urlopen(req, timeout=12) as response:
-                content = response.read().decode("utf-8", errors="ignore")
-                proxies = [
-                    line.strip() for line in content.splitlines()
-                    if line.strip() and ":" in line.strip() and not line.strip().startswith("#")
-                ]
-                all_proxies.update(proxies)
-                sys.stdout.write(f"{GREEN}✔ {len(proxies):>5} found{RESET}\n")
-        except Exception as e:
-            short_err = str(e)[:28]
-            sys.stdout.write(f"{RED}✗ Failed ({short_err}){RESET}\n")
+fn short_source_label(url: &str, max_len: usize) -> String {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let mut parts = without_scheme.split('/');
+    let host = parts.next().unwrap_or(without_scheme);
+    let rest: Vec<&str> = parts.filter(|s| !s.is_empty()).collect();
 
-    sys.stdout.write(f"  {BORDER_P}├{'─'*71}┤{RESET}\n")
+    let compact = if host == "raw.githubusercontent.com" && rest.len() >= 2 {
+        let owner = rest[0];
+        let file = rest.last().copied().unwrap_or("");
+        format!("{owner}/{file}")
+    } else if !rest.is_empty() {
+        let tail = rest.last().copied().unwrap_or("");
+        if tail.len() > 24 || tail.contains('?') {
+            host.to_string()
+        } else {
+            format!("{host}/{tail}")
+        }
+    } else {
+        host.to_string()
+    };
 
-    if all_proxies:
-        timestamp = datetime.now().strftime("%H%M%S")
-        content = "\n".join(sorted(all_proxies)) + "\n"
+    truncate_ellipsis(&compact, max_len)
+}
 
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        
-        if os.path.basename(script_dir).lower() == "modules":
-            project_root = os.path.dirname(script_dir)
-        else:
-            project_root = script_dir
+#[allow(clippy::too_many_arguments)]
+fn render_live_block(
+    out: &mut impl Write,
+    move_up: bool,
+    spin_idx: usize,
+    done: usize,
+    total: usize,
+    ok_count: usize,
+    err_count: usize,
+    raw_count: usize,
+    unique_count: usize,
+    elapsed_secs: f64,
+    feed: &VecDeque<FeedEntry>,
+) {
+    let active = done < total;
+    let pct = if total == 0 {
+        100.0
+    } else {
+        (done as f64 / total as f64) * 100.0
+    };
+    let spinner_str = if active {
+        format!("{NEON_GREEN}{}{RESET}", SPINNER[spin_idx % SPINNER.len()])
+    } else {
+        format!("{NEON_GREEN}●{RESET}")
+    };
 
-        save_dir = os.path.join(project_root, "proxies")
-        os.makedirs(save_dir, exist_ok=True)
+    let bar_w = 28usize;
+    let bar = build_progress_bar(done, total, bar_w, active);
+    let counts_vis = format!("{pct:5.1}%  ({done:>3}/{total})");
+    let elapsed_vis = format!("{elapsed_secs:>5.1}s");
+    // "  X [bar]  counts   elapsed  " -> visible len = 2 + 1 + 1 + 1 + bar_w + 1 + 2 + counts_vis + 2 + elapsed_vis
+    let row0_vis_len = 2 + 1 + 1 + 1 + bar_w + 1 + 2 + counts_vis.chars().count() + elapsed_vis.chars().count();
+    let row0_gap = PANEL_INNER.saturating_sub(row0_vis_len + 2);
+    let row0_inner = format!(
+        "  {spinner_str} {ASH}[{RESET}{bar}{ASH}]{RESET}  {WHITE}{counts_vis}{RESET}{}{MUTED}{elapsed_vis}{RESET}  ",
+        " ".repeat(row0_gap)
+    );
+    let row0 = pad_box_line(&row0_inner, row0_vis_len + row0_gap + 2);
 
-        output_file = os.path.join(save_dir, f"proxies_{timestamp}.txt")
-        latest_file = os.path.join(save_dir, "proxies.txt")
+    let uniq_s = format_commas(unique_count);
+    let raw_s = format_commas(raw_count);
+    let row1_vis = format!(
+        "  Unique {uniq_s}   Raw {raw_s}   Sources {ok_count} ok · {err_count} err"
+    );
+    let row1_styled = format!(
+        "  {MUTED}Unique{RESET} {NEON_GREEN}{BOLD}{uniq_s}{RESET}   {MUTED}Raw{RESET} {GREY_MID}{raw_s}{RESET}   {MUTED}Sources{RESET} {WHITE}{ok_count} ok{RESET} {ASH}·{RESET} {err_color}{err_count} err{RESET}",
+        err_color = if err_count > 0 { RED } else { MUTED }
+    );
+    let row1 = pad_box_line(&row1_styled, row1_vis.chars().count());
 
-        try:
-            with open(output_file, "w", encoding="utf-8") as f:
-                f.write(content)
+    let sep = format!("  {BORDER_P}├{}┤{RESET}", "─".repeat(PANEL_INNER));
+    let bot = format!("  {BORDER_P}└{}┘{RESET}", "─".repeat(PANEL_INNER));
 
-            with open(latest_file, "w", encoding="utf-8") as f:
-                f.write(content)
+    if move_up {
+        let _ = queue!(out, MoveUp(LIVE_BLOCK_ROWS));
+    }
 
-            sys.stdout.write(
-                f"  {BORDER_P}│{RESET}  {GREEN}✔ Saved {WHITE}{BOLD}{len(all_proxies):,}{RESET}{GREEN} unique proxies → {output_file}{RESET}\n"
-            )
-            sys.stdout.write(
-                f"  {BORDER_P}│{RESET}  {MUTED}Also updated proxies/proxies.txt{RESET}\n"
-            )
-            sys.stdout.write(
-                f"  {BORDER_P}│{RESET}  {MUTED}Run Option 06 (Proxy Checker) next.{RESET}\n"
-            )
-        except Exception as e:
-            sys.stdout.write(
-                f"  {BORDER_P}│{RESET}  {RED}[!] Failed to write: {e}{RESET}\n"
-                f"  {BORDER_P}│{RESET}  {MUTED}Move the TraceX folder out of Downloads and try again.{RESET}\n"
-            )
-    else:
-        sys.stdout.write(f"  {BORDER_P}│{RESET}  {RED}[!] No proxies found.{RESET}\n")
+    let lines_to_draw = [row0, row1, sep];
+    for line in &lines_to_draw {
+        let _ = queue!(out, Clear(ClearType::CurrentLine), Print(line), Print("\r\n"));
+    }
 
-    sys.stdout.write(f"  {BORDER_P}└{'─'*71}┘{RESET}\n\n")
+    for idx in 0..FEED_ROWS {
+        let feed_line = if let Some(entry) = feed.get(idx) {
+            let dot = if entry.ok {
+                format!("{NEON_GREEN}●{RESET}")
+            } else {
+                format!("{RED}○{RESET}")
+            };
+            let detail_color = if entry.ok { GREY_HOT } else { RED };
+            let vis = format!("  ● {:<34}  {:>28}", entry.source, entry.detail);
+            let styled = format!(
+                "  {dot} {GREY_MID}{:<34}{RESET}  {detail_color}{:>28}{RESET}",
+                entry.source, entry.detail
+            );
+            pad_box_line(&styled, vis.chars().count())
+        } else {
+            let vis = "  · awaiting source";
+            if idx == 0 && feed.is_empty() {
+                pad_box_line(&format!("  {MUTED}· awaiting source{RESET}"), vis.chars().count())
+            } else {
+                pad_box_line("", 0)
+            }
+        };
+        let _ = queue!(
+            out,
+            Clear(ClearType::CurrentLine),
+            Print(feed_line),
+            Print("\r\n")
+        );
+    }
 
+    let _ = queue!(out, Clear(ClearType::CurrentLine), Print(bot), Print("\r\n"));
+    let _ = out.flush();
+}
 
-if __name__ == "__main__":
-    run_proxy_scraper()
+pub async fn run_proxy_scraper() {
+    let total = SOURCES.len();
+    let mut all_proxies: HashSet<String> = HashSet::new();
+    let interactive = io::stdout().is_terminal();
+
+    let title = "Proxy scraper";
+    let header_dashes = PANEL_INNER.saturating_sub(6 + title.len() + 2);
+    let top_border = format!(
+        "\n  {BORDER_P}┌───[ {WHITE}{BOLD}{title}{RESET}{BORDER_P} ]{}┐{RESET}",
+        "─".repeat(header_dashes)
+    );
+    let sub_vis = format!("  {total} public sources · 16 concurrent fetches");
+    let sub_line = pad_box_line(
+        &format!("  {GREY_MID}{total} public sources{RESET} {ASH}·{RESET} {MUTED}16 concurrent fetches{RESET}"),
+        sub_vis.chars().count(),
+    );
+    let mid_sep = format!("  {BORDER_P}├{}┤{RESET}", "─".repeat(PANEL_INNER));
+
+    {
+        let mut out = io::stdout().lock();
+        if interactive {
+            let _ = queue!(
+                out,
+                Hide,
+                Print(&top_border),
+                Print("\r\n"),
+                Print(&sub_line),
+                Print("\r\n"),
+                Print(&mid_sep),
+                Print("\r\n")
+            );
+            let _ = out.flush();
+        } else {
+            let _ = writeln!(out, "{top_border}\n{sub_line}\n{mid_sep}");
+            let _ = out.flush();
+        }
+    }
+
+    let _cursor_guard = CursorShowGuard {
+        active: interactive,
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .build()
+        .expect("reqwest client");
+
+    let mut stream = stream::iter(SOURCES.iter().enumerate().map(|(idx, &url)| {
+        let c = client.clone();
+        async move { (idx + 1, url, fetch_source(c, url).await) }
+    }))
+    .buffer_unordered(16);
+
+    let started = Instant::now();
+    let mut done = 0usize;
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    let mut raw_count = 0usize;
+    let mut spin_idx = 0usize;
+    let mut feed: VecDeque<FeedEntry> = VecDeque::with_capacity(FEED_ROWS);
+
+    if interactive {
+        let mut out = io::stdout().lock();
+        render_live_block(
+            &mut out,
+            false,
+            spin_idx,
+            done,
+            total,
+            ok_count,
+            err_count,
+            raw_count,
+            all_proxies.len(),
+            0.0,
+            &feed,
+        );
+    }
+
+    let mut tick = tokio::time::interval(Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            maybe_item = stream.next() => {
+                match maybe_item {
+                    Some((_i, url, res)) => {
+                        done += 1;
+                        let src_label = short_source_label(url, 34);
+                        let entry = match res {
+                            Ok(proxies) => {
+                                ok_count += 1;
+                                let count = proxies.len();
+                                raw_count += count;
+                                all_proxies.extend(proxies);
+                                FeedEntry {
+                                    ok: true,
+                                    source: src_label,
+                                    detail: format!("+{} proxies", format_commas(count)),
+                                }
+                            }
+                            Err(e) => {
+                                err_count += 1;
+                                let short_err: String = e.chars().take(28).collect();
+                                FeedEntry {
+                                    ok: false,
+                                    source: src_label,
+                                    detail: short_err,
+                                }
+                            }
+                        };
+                        if feed.len() == FEED_ROWS {
+                            feed.pop_front();
+                        }
+                        feed.push_back(entry);
+
+                        if interactive {
+                            let mut out = io::stdout().lock();
+                            render_live_block(
+                                &mut out,
+                                true,
+                                spin_idx,
+                                done,
+                                total,
+                                ok_count,
+                                err_count,
+                                raw_count,
+                                all_proxies.len(),
+                                started.elapsed().as_secs_f64(),
+                                &feed,
+                            );
+                        } else if done % 50 == 0 || done == total {
+                            println!(
+                                "{}",
+                                pad_box_line(
+                                    &format!(
+                                        "  {MUTED}[{done:>3}/{total}]{RESET} {WHITE}{} unique{RESET}  {MUTED}({ok_count} ok, {err_count} err){RESET}",
+                                        format_commas(all_proxies.len())
+                                    ),
+                                    format!("  [{done:>3}/{total}] {} unique  ({ok_count} ok, {err_count} err)", format_commas(all_proxies.len())).chars().count()
+                                )
+                            );
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = tick.tick() => {
+                if interactive {
+                    spin_idx = spin_idx.wrapping_add(1);
+                    let mut out = io::stdout().lock();
+                    render_live_block(
+                        &mut out,
+                        true,
+                        spin_idx,
+                        done,
+                        total,
+                        ok_count,
+                        err_count,
+                        raw_count,
+                        all_proxies.len(),
+                        started.elapsed().as_secs_f64(),
+                        &feed,
+                    );
+                }
+            }
+        }
+    }
+
+    if interactive {
+        let mut out = io::stdout().lock();
+        render_live_block(
+            &mut out,
+            true,
+            spin_idx,
+            done,
+            total,
+            ok_count,
+            err_count,
+            raw_count,
+            all_proxies.len(),
+            started.elapsed().as_secs_f64(),
+            &feed,
+        );
+        // Replace bottom border with a divider before printing final output files.
+        let _ = queue!(
+            out,
+            MoveUp(1),
+            Clear(ClearType::CurrentLine),
+            SetForegroundColor(Color::Rgb {
+                r: COLOR_ASH[0],
+                g: COLOR_ASH[1],
+                b: COLOR_ASH[2]
+            }),
+            Print(&mid_sep),
+            ResetColor,
+            Print("\r\n")
+        );
+        let _ = out.flush();
+    } else {
+        println!("{mid_sep}");
+    }
+
+    if !all_proxies.is_empty() {
+        let timestamp = Local::now().format("%H%M%S").to_string();
+        let mut sorted: Vec<String> = all_proxies.into_iter().collect();
+        sorted.sort();
+        let total_unique = sorted.len();
+        let content = format!("{}\n", sorted.join("\n"));
+
+        let save_dir = Path::new("proxies");
+        if let Err(e) = fs::create_dir_all(save_dir) {
+            let msg = format!("  Failed to create proxies/: {e}");
+            println!(
+                "{}",
+                pad_box_line(&format!("  {RED}Failed to create proxies/: {e}{RESET}"), msg.chars().count())
+            );
+            println!("  {BORDER_P}└{}┘{RESET}\n", "─".repeat(PANEL_INNER));
+            return;
+        }
+
+        let output_file = save_dir.join(format!("proxies_{timestamp}.txt"));
+        let latest_file = save_dir.join("proxies.txt");
+
+        match fs::write(&output_file, &content).and_then(|_| fs::write(&latest_file, &content)) {
+            Ok(()) => {
+                let unique_fmt = format_commas(total_unique);
+                let out_disp = output_file.display().to_string();
+                let s_vis = format!("  Saved {unique_fmt} unique proxies → {out_disp}");
+                println!(
+                    "{}",
+                    pad_box_line(
+                        &format!("  {NEON_GREEN}Saved{RESET} {WHITE}{BOLD}{unique_fmt}{RESET} {GREEN}unique proxies{RESET} {MUTED}→{RESET} {WHITE}{out_disp}{RESET}"),
+                        s_vis.chars().count()
+                    )
+                );
+                let u_vis = "  Updated proxies/proxies.txt · run 06 / CHECK to verify";
+                println!(
+                    "{}",
+                    pad_box_line(
+                        &format!("  {MUTED}Updated proxies/proxies.txt · run{RESET} {GREY_HOT}06 / CHECK{RESET} {MUTED}to verify{RESET}"),
+                        u_vis.chars().count()
+                    )
+                );
+            }
+            Err(e) => {
+                let e_vis = format!("  Failed to write proxies: {e}");
+                println!(
+                    "{}",
+                    pad_box_line(&format!("  {RED}Failed to write proxies: {e}{RESET}"), e_vis.chars().count())
+                );
+            }
+        }
+    } else {
+        let n_vis = "  No proxies found across sources";
+        println!(
+            "{}",
+            pad_box_line(&format!("  {RED}No proxies found across sources{RESET}"), n_vis.chars().count())
+        );
+    }
+
+    println!("  {BORDER_P}└{}┘{RESET}\n", "─".repeat(PANEL_INNER));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_short_source_label_and_bar() {
+        assert_eq!(
+            short_source_label("https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt", 34),
+            "TheSpeedX/http.txt"
+        );
+        assert_eq!(
+            short_source_label("https://api.proxyscrape.com/v2/?request=getproxies", 34),
+            "api.proxyscrape.com"
+        );
+        let bar = build_progress_bar(5, 10, 10, true);
+        assert!(bar.contains('█'));
+        assert!(bar.contains('▓'));
+        assert!(bar.contains('░'));
+    }
+}

@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+*.exe
+*.pdb
+
+# Runtime outputs & local sensitive inputs
+/output/
+/proxies/
+/Alive_Proxies_*/
+proxies.txt
+proxies_alive
+proxies_alive.txt
+
+# Archives & logs
+*.zip
+*.log
